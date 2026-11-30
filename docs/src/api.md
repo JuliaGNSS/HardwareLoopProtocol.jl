@@ -5,6 +5,7 @@
 ```@docs
 SegmentConfig
 BandEntry
+SignalEntry
 Segment
 create_segment
 attach_segment
@@ -13,6 +14,7 @@ segment_exists
 unlink_segment
 segment_config
 band_table
+signal_table
 PROTOCOL_VERSION
 ```
 
@@ -77,11 +79,11 @@ set_receiver_pid!
 
 ```@docs
 EventTag
-RecordEvent
+IntegrationEvent
 BitEvent
-EpochStateEvent
+LoopStateEvent
 StatusEvent
-TapsEvent
+CorrelatorOutputsEvent
 ```
 
 ## Commands
@@ -90,6 +92,7 @@ TapsEvent
 CommandTag
 ArmCommand
 ConfigureCommand
+Base.isvalid(::ConfigureCommand)
 ReleaseCommand
 ShutdownCommand
 QueryStateCommand

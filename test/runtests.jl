@@ -3,9 +3,10 @@ using HardwareLoopProtocol
 const HLP = HardwareLoopProtocol
 
 const BANDS = [BandEntry(:L1, 4e6; intermediate_frequency_hz = -83.0), BandEntry(:L5, 25e6; rf_input = 2)]
+const SIGNALS = [SignalEntry(:GPSL1CA, 250.0), SignalEntry(:GPSL5I, 25.0)]
 
-record(k) = RecordEvent(ComplexF64(k, -k), 4000, 1, HLP.RECORD_HAS_CN0, 1e4, 100.0 + k, 0.1)
-tag(k; channel = 1) = EventTag(HLP.EVENT_RECORD, channel, 4000k; band = 1, prn = 7)
+integration(k) = IntegrationEvent(ComplexF64(k, -k), 4000, 1, HLP.INTEGRATION_FIRST_AFTER_ARM, 40.0, 100.0 + k, 0.1)
+tag(k; channel = 1) = EventTag(HLP.EVENT_INTEGRATION, channel, 4000k; band = 1, prn = 7)
 
 @testset "Fixed names round-trip" begin
     n = FixedName(:GalileoE1B_BOC11)
@@ -22,7 +23,11 @@ end
     @test sizeof(CommandTag) == 16
     @test sizeof(BandEntry) == 64
     @test fieldoffset(BandEntry, 3) == 32    # intermediate_frequency_hz
-    for T in (RecordEvent, BitEvent, EpochStateEvent, StatusEvent, TapsEvent, NavSolutionEvent, NavSatelliteEvent)
+    @test sizeof(SignalEntry) == 32
+    @test HLP.OFF_SIGNAL_TABLE + HLP.MAX_SIGNALS * HLP.SIGNAL_ENTRY_BYTES <= HLP.HEADER_BYTES
+    @test sizeof(ArmCommand) == 120
+    @test sum(sizeof, fieldtypes(ArmCommand)) == sizeof(ArmCommand)    # no implicit padding
+    for T in (IntegrationEvent, BitEvent, LoopStateEvent, StatusEvent, CorrelatorOutputsEvent, NavSolutionEvent, NavSatelliteEvent)
         @test isbitstype(T)
         @test sizeof(T) <= HLP.EVENT_PAYLOAD_BYTES
     end
@@ -34,8 +39,49 @@ end
     @test HLP.layout_hash() != HLP._fnv1a_mix(0xcbf29ce484222325, 1)
 end
 
+@testset "An arm refuses correlator offsets it cannot carry" begin
+    arm(; kwargs...) = ArmCommand(; signal = :GPSL1CA, prn = 7, carrier_doppler_hz = 0.0, code_doppler_hz = 0.0,
+        code_phase_chips = 0.0, application_sample_index = 0, kwargs...)
+    @test arm(; correlator_sample_offsets = (-2, 0, 2), num_correlators = 3).num_correlators == 3
+    @test_throws ArgumentError arm(; correlator_sample_offsets = (-3, -2, -1, 0, 1, 2), num_correlators = 5)
+    @test_throws ArgumentError arm(; correlator_sample_offsets = (-2, 0, 2), num_correlators = 4)
+    @test_throws ArgumentError arm(; correlator_sample_offsets = (-2, 0, 2), num_correlators = 0)
+    # A noise reference's correlators are the loop process's choice.
+    @test arm(; correlator_sample_offsets = (), num_correlators = 0, signal_index = 0).signal_index == 0
+end
+
+@testset "A configure command sets exactly the fields it is given" begin
+    cfg = ConfigureCommand(; num_code_periods_to_integrate = HLP.INTEGRATE_WHOLE_BIT, event_flags = 0)
+    @test cfg.set_fields == HLP.CONFIGURE_SET_NUM_CODE_PERIODS_TO_INTEGRATE | HLP.CONFIGURE_SET_EVENT_FLAGS
+    @test cfg.num_code_periods_to_integrate == 0 && cfg.event_flags == 0
+    @test ConfigureCommand().set_fields == 0
+    all_set = ConfigureCommand(; nco_update_interval_samples = 4000, max_coherent_integration_time_s = 0.02,
+        nco_command_delay_samples = 2, num_code_periods_to_integrate = 1, noise_rearm_nco_updates = 1000,
+        max_backlog_nco_updates = 4, event_flags = HLP.EVENTS_CORRELATOR_OUTPUTS)
+    @test all_set.set_fields == HLP.CONFIGURE_SET_ALL
+    @test all_set == ConfigureCommand(4000, 0.02, 2, 1, 1000, 4, HLP.EVENTS_CORRELATOR_OUTPUTS, 127)
+end
+
+@testset "A configure command is valid only within the documented ranges" begin
+    @test isvalid(ConfigureCommand())
+    @test isvalid(ConfigureCommand(; nco_command_delay_samples = 0, num_code_periods_to_integrate = HLP.INTEGRATE_WHOLE_BIT,
+        max_backlog_nco_updates = 0, event_flags = HLP.EVENTS_ALL))
+    @test !isvalid(ConfigureCommand(; nco_update_interval_samples = 0))
+    @test !isvalid(ConfigureCommand(; max_coherent_integration_time_s = 0.0))
+    @test !isvalid(ConfigureCommand(; max_coherent_integration_time_s = Inf))
+    @test !isvalid(ConfigureCommand(; nco_command_delay_samples = -1))
+    @test !isvalid(ConfigureCommand(; num_code_periods_to_integrate = -1))
+    @test !isvalid(ConfigureCommand(; noise_rearm_nco_updates = 0))
+    @test !isvalid(ConfigureCommand(; max_backlog_nco_updates = -1))
+    @test !isvalid(ConfigureCommand(; event_flags = UInt32(2)))
+    @test !isvalid(ConfigureCommand(0, 0.0, 0, 0, 0, 0, 0, UInt32(128)))
+    # An unset field is not checked.
+    @test isvalid(ConfigureCommand(0, 0.0, -1, -1, 0, -1, UInt32(2), 0))
+end
+
 @testset "A heap-backed segment carries its configuration" begin
-    config = SegmentConfig(; channel_count = 3, bands = BANDS, event_capacity = 100, command_capacity = 5)
+    config = SegmentConfig(; channel_count = 3, bands = BANDS, signals = SIGNALS, event_capacity = 100,
+        command_capacity = 5)
     @test config.event_capacity == 128     # rounded up to a power of two
     @test config.command_capacity == 8
     seg = create_segment(nothing, config)
@@ -44,6 +90,10 @@ end
     @test band_table(seg)[1].intermediate_frequency_hz == -83.0
     @test band_table(seg)[2].intermediate_frequency_hz == 0.0
     @test BANDS[1] != BandEntry(:L1, 4e6)
+    @test signal_table(seg) == SIGNALS
+    @test signal_table(seg)[1].signal == FixedName(:GPSL1CA)
+    @test signal_table(seg)[2].carrier_doppler_pull_in_range_hz == 25.0
+    @test segment_config(seg).signals == SIGNALS
     @test segment_config(seg).event_capacity == 128
     @test loop_state(seg) == HLP.LOOP_STATE_STARTING
     set_loop_state!(seg, HLP.LOOP_STATE_RUNNING)
@@ -56,6 +106,9 @@ end
     @test ring_capacity(event_ring(seg, 1)) == 128
     @test ring_capacity(command_ring(seg)) == 8
     @test_throws ArgumentError SegmentConfig(; channel_count = 0, bands = BANDS)
+    @test_throws ArgumentError SegmentConfig(; channel_count = 1, bands = BANDS,
+        signals = fill(SIGNALS[1], HLP.MAX_SIGNALS + 1))
+    @test isempty(SegmentConfig(; channel_count = 1, bands = BANDS).signals)
     close(seg)
     @test seg.base == Ptr{UInt8}(0)
 end
@@ -66,7 +119,7 @@ end
     status, _, _ = peek!(ring, EventTag)
     @test status === :empty
     for k = 1:10
-        @test publish!(ring, tag(k), record(k)) == k - 1
+        @test publish!(ring, tag(k), integration(k)) == k - 1
     end
     @test ring_available(ring) == 10
     @test ring_space(ring) == 6
@@ -74,11 +127,11 @@ end
         status, view, lost = peek!(ring, EventTag)
         @test status === :ok
         @test lost == 0
-        @test view.tag.kind == HLP.EVENT_RECORD
-        @test view.tag.device_sample == 4000k
+        @test view.tag.kind == HLP.EVENT_INTEGRATION
+        @test view.tag.sample_index == 4000k
         @test view.tag.prn == 7
-        body = payload(RecordEvent, ring, view)
-        @test body == record(k)
+        body = payload(IntegrationEvent, ring, view)
+        @test body == integration(k)
         # Peeking again without committing returns the same slot.
         @test peek!(ring, EventTag)[2].index == view.index
         commit!(ring, view)
@@ -94,7 +147,7 @@ end
     _, view, _ = peek!(ring, EventTag)
     @test view.tag.kind == HLP.EVENT_BIT
     bit = payload(BitEvent, ring, view)
-    @test bit.soft_bit == -3.5f0 && bit.polarity == -1 && bit.bit_index == 42
+    @test bit.soft_bit == -3.5f0 && bit.bit_polarity == -1 && bit.bit_index == 42
     commit!(ring, view)
     _, view, _ = peek!(ring, EventTag)
     st = payload(StatusEvent, ring, view)
@@ -108,20 +161,20 @@ end
     seg = create_segment(nothing, SegmentConfig(; channel_count = 1, bands = BANDS, event_capacity = 8))
     ring = event_ring(seg, 1)
     for k = 1:20
-        publish!(ring, tag(k), record(k))
+        publish!(ring, tag(k), integration(k))
     end
     @test producer_overruns(ring) == 12
     status, view, lost = peek!(ring, EventTag)
     @test status === :lost
     @test lost == 12
     @test consumer_lost(ring) == 12
-    # The oldest intact slot is record 13.
-    @test payload(RecordEvent, ring, view) == record(13)
+    # The oldest intact slot is integration 13.
+    @test payload(IntegrationEvent, ring, view) == integration(13)
     commit!(ring, view)
     for k = 14:20
         status, view, lost = peek!(ring, EventTag)
         @test status === :ok && lost == 0
-        @test payload(RecordEvent, ring, view) == record(k)
+        @test payload(IntegrationEvent, ring, view) == integration(k)
         commit!(ring, view)
     end
     @test peek!(ring, EventTag)[1] === :empty
@@ -133,8 +186,7 @@ end
     ring = command_ring(seg)
     arm = ArmCommand(
         FixedName(:GPSL1CA), FixedName(:GPSL1CA), 7, 1, 1500.0, 1.5, 100.5, 40_000,
-        (-2, 0, 2, 0, 0), 3, 4, 1, 1.0, 1.0, 0.0, 4e6, 0.0, 0.0,
-        HLP.SECONDARY_PRIMARY_ONLY, 1, 1, 0, 0,
+        (-2, 0, 2, 0, 0), 3, 1, HLP.SECONDARY_CODE_LOOP_WIPES, 0, 0x0000,
     )
     for seq = 1:4
         @test try_publish!(ring, CommandTag(HLP.COMMAND_ARM, 1, seq), arm)
@@ -145,7 +197,7 @@ end
     @test view.tag.kind == HLP.COMMAND_ARM && view.tag.sequence == 1
     got = payload(ArmCommand, ring, view)
     @test got == arm
-    @test got.tap_sample_shifts == (-2, 0, 2, 0, 0)
+    @test got.correlator_sample_offsets == (-2, 0, 2, 0, 0)
     commit!(ring, view)
     @test try_publish!(ring, CommandTag(HLP.COMMAND_RELEASE, 1, 5), ReleaseCommand())
     @test try_publish!(ring, CommandTag(HLP.COMMAND_SHUTDOWN, 0, 6), ShutdownCommand()) == false
@@ -156,12 +208,12 @@ end
     seg = create_segment(nothing, SegmentConfig(; channel_count = 2, bands = BANDS, event_capacity = 8))
     slot = snapshot_slot(seg, 2)
     @test isnothing(read_snapshot(slot))
-    state = EpochStateEvent(1500.0, 1.5, 123.5, 0.25, 2e4, 1499.0, 1.49, 48_000, 13, 0, 1,
-                            HLP.STATE_SYNC_FOUND | HLP.STATE_CODE_PHASE_ANCHORED)
-    write_snapshot!(slot, EventTag(HLP.EVENT_EPOCH_STATE, 2, 44_000; prn = 9), state)
+    state = LoopStateEvent(1500.0, 1.5, 123.5, 0.25, 43.0, 1499.0, 1.49, 48_000, 13, 0, 1,
+                            HLP.STATE_BIT_OR_SECONDARY_CODE_SYNCED | HLP.STATE_CODE_PHASE_KNOWN)
+    write_snapshot!(slot, EventTag(HLP.EVENT_LOOP_STATE, 2, 44_000; prn = 9), state)
     got = read_snapshot(slot)
     @test !isnothing(got)
-    @test got[1].prn == 9 && got[1].device_sample == 44_000
+    @test got[1].prn == 9 && got[1].sample_index == 44_000
     @test got[2] == state
     @test HLP.snapshot_sequence(slot) == 2
     # The other channel's slot is untouched.
@@ -169,24 +221,24 @@ end
     close(seg)
 end
 
-nav_solution(k; flags = HLP.NAV_RUNNING | HLP.NAV_SEEDED | HLP.NAV_VALID) = NavSolutionEvent(
-    k, (3.9e6, 3.0e5, 5.0e6), (0.1, -0.2, 0.3), 12.5, 1e-7, 7_000_000 + k, 0.25, 4.5, 1.5, 0.0,
+nav_solution(k; flags = HLP.NAV_VECTOR_TRACKING_ACTIVE | HLP.NAV_SOLUTION_FROM_NAV_FILTER | HLP.NAV_VALID) = NavSolutionEvent(
+    k, (3.9e6, 3.0e5, 5.0e6), (0.1, -0.2, 0.3), 0.03, 7_000_000 + k, 0.25, 4.5, 1.5, 0.0,
     (2.0f0, 1.8f0, 1.2f0, 1.0f0, 0.7f0), Int32(6), Int32(7), flags,
 )
 
 @testset "Navigation events have the wire geometry" begin
-    @test sizeof(NavSolutionEvent) == 144
+    @test sizeof(NavSolutionEvent) == 136
     @test sizeof(NavSatelliteEvent) == 96
-    @test fieldoffset(NavSolutionEvent, 11) == 112    # dop
+    @test fieldoffset(NavSolutionEvent, 10) == 104    # dop
     @test fieldoffset(NavSatelliteEvent, 8) == 88     # channel
     @test sizeof(NavSolutionEvent) <= HLP.SNAPSHOT_BYTES - 8 - HLP.SLOT_TAG_BYTES
     sat = NavSatelliteEvent(3, :GPSL1CA, (1.0, 2.0, 3.0), 0.07, 1.5, -0.1, 45.0, 2,
-                            HLP.NAV_SAT_TRACKED | HLP.NAV_SAT_IN_SOLUTION, HLP.NAV_NOT_RELEASED)
+                            HLP.NAV_SAT_IN_SOLUTION, HLP.NAV_NOT_RELEASED)
     @test sat.signal == FixedName(:GPSL1CA)
     @test sat.channel == 2 && sat.pad == 0
 end
 
-@testset "The nav ring and its snapshot carry a cycle, solution last" begin
+@testset "The nav ring and its snapshot carry an update, solution last" begin
     seg = create_segment(nothing, SegmentConfig(; channel_count = 2, bands = BANDS, event_capacity = 8, nav_capacity = 3))
     @test segment_config(seg).nav_capacity == 4
     @test navigation_mode(seg) == HLP.NAV_NONE
@@ -196,13 +248,13 @@ end
     @test ring_capacity(ring) == 4
     @test peek!(ring, EventTag)[1] === :empty
     @test isnothing(read_nav_snapshot(seg))
-    epoch = 400_000
+    measurement_epoch_sample_index = 400_000
     for prn in (5, 9)
-        publish!(ring, EventTag(HLP.EVENT_NAV_SATELLITE, 0, epoch; prn),
+        publish!(ring, EventTag(HLP.EVENT_NAV_SATELLITE, 0, measurement_epoch_sample_index; prn),
                  NavSatelliteEvent(1, :GPSL1CA, (1.0, 2.0, 3.0), 0.07, 1.5, -0.1, 45.0, prn,
-                                   HLP.NAV_SAT_TRACKED, HLP.NAV_NOT_RELEASED))
+                                   0x00, HLP.NAV_NOT_RELEASED))
     end
-    publish_nav_solution!(seg, EventTag(HLP.EVENT_NAV_SOLUTION, 0, epoch), nav_solution(1))
+    publish_nav_solution!(seg, EventTag(HLP.EVENT_NAV_SOLUTION, 0, measurement_epoch_sample_index), nav_solution(1))
     kinds = UInt8[]
     prns = Int[]
     while true
@@ -210,11 +262,11 @@ end
         status === :empty && break
         @test lost == 0
         push!(kinds, view.tag.kind)
-        @test view.tag.channel == 0 && view.tag.device_sample == epoch
+        @test view.tag.channel == 0 && view.tag.sample_index == measurement_epoch_sample_index
         if view.tag.kind == HLP.EVENT_NAV_SATELLITE
             sat = payload(NavSatelliteEvent, ring, view)
             push!(prns, view.tag.prn)
-            @test sat.channel == view.tag.prn && sat.cycle == 1
+            @test sat.channel == view.tag.prn && sat.update_index == 1
         else
             @test payload(NavSolutionEvent, ring, view) == nav_solution(1)
         end
@@ -223,13 +275,13 @@ end
     @test kinds == [HLP.EVENT_NAV_SATELLITE, HLP.EVENT_NAV_SATELLITE, HLP.EVENT_NAV_SOLUTION]
     @test prns == [5, 9]
     tag, solution = read_nav_snapshot(seg)
-    @test tag.kind == HLP.EVENT_NAV_SOLUTION && tag.device_sample == epoch
+    @test tag.kind == HLP.EVENT_NAV_SOLUTION && tag.sample_index == measurement_epoch_sample_index
     @test solution == nav_solution(1)
     # The snapshot keeps the newest when the ring overruns.
     for k = 2:7
-        publish_nav_solution!(seg, EventTag(HLP.EVENT_NAV_SOLUTION, 0, k * epoch), nav_solution(k))
+        publish_nav_solution!(seg, EventTag(HLP.EVENT_NAV_SOLUTION, 0, k * measurement_epoch_sample_index), nav_solution(k))
     end
-    @test read_nav_snapshot(seg)[2].cycle == 7
+    @test read_nav_snapshot(seg)[2].update_index == 7
     status, view, lost = peek!(ring, EventTag)
     @test status === :lost && lost == 2
     # The channels' rings and snapshots are elsewhere.
@@ -255,14 +307,14 @@ end
                 status, view, l = peek!(ring, EventTag)
                 lost += Int(l)
                 status === :empty && continue
-                body = payload(RecordEvent, ring, view)
+                body = payload(IntegrationEvent, ring, view)
                 if isnothing(body)
                     torn_payload += 1
                 else
-                    # Every field of a record is derived from its index; a torn
+                    # Every field of an integration is derived from its index; a torn
                     # read would break the relation.
-                    k = Int(view.tag.device_sample ÷ 4000)
-                    body == record(k) || (torn += 1)
+                    k = Int(view.tag.sample_index ÷ 4000)
+                    body == integration(k) || (torn += 1)
                     seen += 1
                     checksum += real(body.prompt)
                 end
@@ -272,7 +324,7 @@ end
         end
         producer = Threads.@spawn begin
             for k = 1:n
-                publish!(ring, tag(k), record(k))
+                publish!(ring, tag(k), integration(k))
             end
         end
         wait(producer)
@@ -317,7 +369,7 @@ end
         while ring_available(ring) >= ring_capacity(ring) ÷ 2 && time() < deadline
             sleep(0.001)
         end
-        publish!(ring, tag(k), record(k))
+        publish!(ring, tag(k), integration(k))
     end
     loop_heartbeat!(seg)
     wait(child)
@@ -328,7 +380,9 @@ end
     @test cstatus === :ok
     @test cview.tag.kind == HLP.COMMAND_CONFIGURE && cview.tag.sequence == 77
     cfg = payload(ConfigureCommand, commands, cview)
-    @test cfg.epoch_length_samples == 4000 && cfg.commit_lead_samples == 2
+    @test cfg.nco_update_interval_samples == 4000 && cfg.nco_command_delay_samples == 2
+    @test cfg.set_fields == HLP.CONFIGURE_SET_NCO_UPDATE_INTERVAL | HLP.CONFIGURE_SET_NCO_COMMAND_DELAY |
+                            HLP.CONFIGURE_SET_MAX_COHERENT_INTEGRATION_TIME
     commit!(commands, cview)
     @test peek!(commands, CommandTag)[1] === :empty
     @test receiver_pid(seg) > 0

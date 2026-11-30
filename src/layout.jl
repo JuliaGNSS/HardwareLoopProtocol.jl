@@ -1,7 +1,7 @@
 # ─────────────────────────────────────────────────────────────────────────────
 # Where everything sits in the segment.
 #
-#   [0, 4096)            header: fixed fields, heartbeats, band table
+#   [0, 4096)            header: fixed fields, heartbeats, band and signal tables
 #   [4096, …)            the command ring (receiver → loop)
 #   then, loop-wide:     the nav ring (loop → receiver) and the nav snapshot slot
 #   then, per channel:   the event ring (loop → receiver) and the snapshot slot
@@ -15,7 +15,10 @@
 const HEADER_BYTES = 4096
 const RING_HEADER_BYTES = 128
 const SNAPSHOT_BYTES = 256
+"How many bands a segment's band table holds."
 const MAX_BANDS = 8
+"How many signals a segment's signal table holds."
+const MAX_SIGNALS = 16
 const CACHE_LINE = 64
 const PAGE = 4096
 
@@ -42,6 +45,7 @@ const OFF_NAV_RING = 88
 const OFF_NAV_CAPACITY = 96
 const OFF_NAVIGATION_MODE = 100
 const OFF_NAV_SNAPSHOT = 104
+const OFF_SIGNAL_COUNT = 112
 const OFF_LOOP_HEARTBEAT = 1024
 const OFF_LOOP_STATE = 1088
 const OFF_RECEIVER_HEARTBEAT = 1152
@@ -49,12 +53,19 @@ const OFF_LOOP_PID = 1216
 const OFF_RECEIVER_PID = 1280
 const OFF_BAND_TABLE = 2048
 const BAND_ENTRY_BYTES = 64
+const OFF_SIGNAL_TABLE = OFF_BAND_TABLE + MAX_BANDS * BAND_ENTRY_BYTES
+const SIGNAL_ENTRY_BYTES = 32
 
 # Loop states.
+"Loop state: the segment exists, the loop process is not running yet."
 const LOOP_STATE_STARTING = UInt64(0)
+"Loop state: the loop process is running."
 const LOOP_STATE_RUNNING = UInt64(1)
+"Loop state: the loop process is shutting down."
 const LOOP_STATE_STOPPING = UInt64(2)
+"Loop state: the loop process has stopped."
 const LOOP_STATE_STOPPED = UInt64(3)
+"Loop state: the loop process stopped on a fault."
 const LOOP_STATE_FAULT = UInt64(4)
 
 # Slot geometry: a sequence word, a 16-byte tag, then the payload.
@@ -70,19 +81,21 @@ const COMMAND_PAYLOAD_BYTES = COMMAND_SLOT_BYTES - SLOT_PAYLOAD_OFFSET
 align(n::Integer, a::Integer) = (n + a - 1) ÷ a * a
 
 """
-    SegmentConfig(; channel_count, bands, event_capacity, command_capacity, device_index,
+    SegmentConfig(; channel_count, bands, signals, event_capacity, command_capacity, device_index,
                   nav_capacity)
 
 What a loop process creates a segment for: how many hardware channels, which
 bands (a vector of [`BandEntry`](@ref)s, the first one the reference band),
+which signals it tracks (a vector of [`SignalEntry`](@ref)s, none by default)
 and how deep the rings are. Capacities are rounded up to powers of two; the
-event capacity defaults to 8192 per channel, eight seconds of records at a
-1 kHz fold rate, and the loop-wide nav ring's to 1024 slots, a few seconds of
-navigation cycles with their satellite events at 10 Hz.
+event capacity defaults to 8192 per channel, eight seconds of integrations at a
+1 kHz NCO update rate, and the loop-wide nav ring's to 1024 slots, a few seconds of
+navigation updates with their satellite events at 10 Hz.
 """
 struct SegmentConfig
     channel_count::Int
     bands::Vector{BandEntry}
+    signals::Vector{SignalEntry}
     event_capacity::Int
     command_capacity::Int
     device_index::Int
@@ -92,6 +105,7 @@ end
 function SegmentConfig(;
     channel_count::Integer,
     bands::AbstractVector{BandEntry},
+    signals::AbstractVector{SignalEntry} = SignalEntry[],
     event_capacity::Integer = 8192,
     command_capacity::Integer = 256,
     device_index::Integer = 1,
@@ -101,12 +115,14 @@ function SegmentConfig(;
     channel_count <= typemax(UInt16) || throw(ArgumentError("too many channels"))
     1 <= length(bands) <= MAX_BANDS ||
         throw(ArgumentError("between 1 and $MAX_BANDS bands are supported"))
+    length(signals) <= MAX_SIGNALS || throw(ArgumentError("at most $MAX_SIGNALS signals are supported"))
     event_capacity >= 2 || throw(ArgumentError("event_capacity must be at least 2"))
     command_capacity >= 2 || throw(ArgumentError("command_capacity must be at least 2"))
     nav_capacity >= 2 || throw(ArgumentError("nav_capacity must be at least 2"))
     SegmentConfig(
         Int(channel_count),
         collect(BandEntry, bands),
+        collect(SignalEntry, signals),
         nextpow(2, Int(event_capacity)),
         nextpow(2, Int(command_capacity)),
         Int(device_index),
@@ -175,17 +191,18 @@ function layout_hash()
     h = _fnv1a_mix(h, COMMAND_SLOT_BYTES)
     h = _fnv1a_mix(h, NAME_BYTES)
     h = _hash_struct(h, EventTag)
-    h = _hash_struct(h, RecordEvent)
+    h = _hash_struct(h, IntegrationEvent)
     h = _hash_struct(h, BitEvent)
-    h = _hash_struct(h, EpochStateEvent)
+    h = _hash_struct(h, LoopStateEvent)
     h = _hash_struct(h, StatusEvent)
-    h = _hash_struct(h, TapsEvent)
+    h = _hash_struct(h, CorrelatorOutputsEvent)
     h = _hash_struct(h, NavSolutionEvent)
     h = _hash_struct(h, NavSatelliteEvent)
     h = _hash_struct(h, CommandTag)
     h = _hash_struct(h, ArmCommand)
     h = _hash_struct(h, ConfigureCommand)
     h = _hash_struct(h, BandEntry)
+    h = _hash_struct(h, SignalEntry)
     h
 end
 
@@ -194,7 +211,7 @@ end
 function _check_geometry()
     sizeof(EventTag) == SLOT_TAG_BYTES || error("EventTag must be $SLOT_TAG_BYTES bytes")
     sizeof(CommandTag) == SLOT_TAG_BYTES || error("CommandTag must be $SLOT_TAG_BYTES bytes")
-    for T in (RecordEvent, BitEvent, EpochStateEvent, StatusEvent, TapsEvent, NavSolutionEvent, NavSatelliteEvent)
+    for T in (IntegrationEvent, BitEvent, LoopStateEvent, StatusEvent, CorrelatorOutputsEvent, NavSolutionEvent, NavSatelliteEvent)
         sizeof(T) <= EVENT_PAYLOAD_BYTES ||
             error("$T ($(sizeof(T)) bytes) does not fit an event slot's $EVENT_PAYLOAD_BYTES-byte payload")
         isbitstype(T) || error("$T must be isbits")
@@ -205,7 +222,8 @@ function _check_geometry()
         isbitstype(T) || error("$T must be isbits")
     end
     sizeof(BandEntry) == BAND_ENTRY_BYTES || error("BandEntry must be $BAND_ENTRY_BYTES bytes")
-    sizeof(EpochStateEvent) <= SNAPSHOT_BYTES - 8 - SLOT_TAG_BYTES || error("EpochStateEvent does not fit the snapshot")
+    sizeof(SignalEntry) == SIGNAL_ENTRY_BYTES || error("SignalEntry must be $SIGNAL_ENTRY_BYTES bytes")
+    sizeof(LoopStateEvent) <= SNAPSHOT_BYTES - 8 - SLOT_TAG_BYTES || error("LoopStateEvent does not fit the snapshot")
     sizeof(NavSolutionEvent) <= SNAPSHOT_BYTES - 8 - SLOT_TAG_BYTES || error("NavSolutionEvent does not fit the snapshot")
     nothing
 end
