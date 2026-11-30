@@ -3,6 +3,7 @@ using HardwareLoopProtocol
 const HLP = HardwareLoopProtocol
 
 const BANDS = [BandEntry(:L1, 4e6; intermediate_frequency_hz = -83.0), BandEntry(:L5, 25e6; rf_input = 2)]
+const SIGNALS = [SignalEntry(:GPSL1CA, 250.0), SignalEntry(:GPSL5I, 25.0)]
 
 integration(k) = IntegrationEvent(ComplexF64(k, -k), 4000, 1, HLP.INTEGRATION_FIRST_AFTER_ARM, 40.0, 100.0 + k, 0.1)
 tag(k; channel = 1) = EventTag(HLP.EVENT_INTEGRATION, channel, 4000k; band = 1, prn = 7)
@@ -22,6 +23,8 @@ end
     @test sizeof(CommandTag) == 16
     @test sizeof(BandEntry) == 64
     @test fieldoffset(BandEntry, 3) == 32    # intermediate_frequency_hz
+    @test sizeof(SignalEntry) == 32
+    @test HLP.OFF_SIGNAL_TABLE + HLP.MAX_SIGNALS * HLP.SIGNAL_ENTRY_BYTES <= HLP.HEADER_BYTES
     @test sizeof(ArmCommand) == 120
     @test sum(sizeof, fieldtypes(ArmCommand)) == sizeof(ArmCommand)    # no implicit padding
     for T in (IntegrationEvent, BitEvent, LoopStateEvent, StatusEvent, CorrelatorOutputsEvent, NavSolutionEvent, NavSatelliteEvent)
@@ -77,7 +80,8 @@ end
 end
 
 @testset "A heap-backed segment carries its configuration" begin
-    config = SegmentConfig(; channel_count = 3, bands = BANDS, event_capacity = 100, command_capacity = 5)
+    config = SegmentConfig(; channel_count = 3, bands = BANDS, signals = SIGNALS, event_capacity = 100,
+        command_capacity = 5)
     @test config.event_capacity == 128     # rounded up to a power of two
     @test config.command_capacity == 8
     seg = create_segment(nothing, config)
@@ -86,6 +90,10 @@ end
     @test band_table(seg)[1].intermediate_frequency_hz == -83.0
     @test band_table(seg)[2].intermediate_frequency_hz == 0.0
     @test BANDS[1] != BandEntry(:L1, 4e6)
+    @test signal_table(seg) == SIGNALS
+    @test signal_table(seg)[1].signal == FixedName(:GPSL1CA)
+    @test signal_table(seg)[2].carrier_doppler_pull_in_range_hz == 25.0
+    @test segment_config(seg).signals == SIGNALS
     @test segment_config(seg).event_capacity == 128
     @test loop_state(seg) == HLP.LOOP_STATE_STARTING
     set_loop_state!(seg, HLP.LOOP_STATE_RUNNING)
@@ -98,6 +106,9 @@ end
     @test ring_capacity(event_ring(seg, 1)) == 128
     @test ring_capacity(command_ring(seg)) == 8
     @test_throws ArgumentError SegmentConfig(; channel_count = 0, bands = BANDS)
+    @test_throws ArgumentError SegmentConfig(; channel_count = 1, bands = BANDS,
+        signals = fill(SIGNALS[1], HLP.MAX_SIGNALS + 1))
+    @test isempty(SegmentConfig(; channel_count = 1, bands = BANDS).signals)
     close(seg)
     @test seg.base == Ptr{UInt8}(0)
 end
