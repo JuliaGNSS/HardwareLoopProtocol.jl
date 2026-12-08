@@ -90,6 +90,7 @@ CorrelatorOutputsEvent
 CommandTag
 ArmCommand
 ConfigureCommand
+Base.isvalid(::ConfigureCommand)
 ReleaseCommand
 ShutdownCommand
 QueryStateCommand
