@@ -102,4 +102,5 @@ PositionVelocityTime also names, it uses their name and adds the unit.
   `get_accumulated_carrier_phase` counts it; it grows while the satellite closes.
   Not the replica carrier phase, which Tracking.jl folds to [-0.5, 0.5). The
   carrier-phase measurement (RINEX `L`, with the opposite sign) adds TrackingLoops'
-  `calc_carrier_phase_correction` in vector tracking.
+  `calc_carrier_phase_correction` in vector tracking, which the loop state carries
+  as `carrier_phase_correction_cycles`.

@@ -115,7 +115,7 @@ snapshot slot instead of draining the event ring.
 
 ```@example usage
 slot = snapshot_slot(seg, 1)
-state = LoopStateEvent(1500.0, 1.5, 123.5, 0.25, 43.0, 1499.0, 1.49, 48_000, 13, 0, 1, 0)
+state = LoopStateEvent(1500.0, 1.5, 123.5, 0.25, 0.0, 43.0, 1499.0, 1.49, 48_000, 13, 0, 1, 0)
 write_snapshot!(slot, EventTag(HLP.EVENT_LOOP_STATE, 1, 44_000; prn = 7), state)
 tag, newest = read_snapshot(slot)
 newest.carrier_doppler_hz

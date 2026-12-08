@@ -208,7 +208,7 @@ end
     seg = create_segment(nothing, SegmentConfig(; channel_count = 2, bands = BANDS, event_capacity = 8))
     slot = snapshot_slot(seg, 2)
     @test isnothing(read_snapshot(slot))
-    state = LoopStateEvent(1500.0, 1.5, 123.5, 0.25, 43.0, 1499.0, 1.49, 48_000, 13, 0, 1,
+    state = LoopStateEvent(1500.0, 1.5, 123.5, 0.25, 0.0, 43.0, 1499.0, 1.49, 48_000, 13, 0, 1,
                             HLP.STATE_BIT_OR_SECONDARY_CODE_SYNCED | HLP.STATE_CODE_PHASE_KNOWN)
     write_snapshot!(slot, EventTag(HLP.EVENT_LOOP_STATE, 2, 44_000; prn = 9), state)
     got = read_snapshot(slot)
