@@ -720,3 +720,23 @@ Base.:(==)(a::BandEntry, b::BandEntry) =
     a.intermediate_frequency_hz == b.intermediate_frequency_hz &&
     a.rf_input == b.rf_input &&
     a.device_index == b.device_index
+
+# ── The signal table ─────────────────────────────────────────────────────────
+
+"""
+    SignalEntry(signal, carrier_doppler_pull_in_range_hz)
+
+One signal the loop process tracks, by its id, and the largest carrier Doppler
+error its tracking loop pulls a satellite in from on that signal: the pull-in
+range for integrations one code period apart, as before bit sync, as
+TrackingLoops' `calc_carrier_doppler_pull_in_range` gives it. A receiver hands a
+satellite over within it, so it sizes its acquisition's Doppler bins from it.
+Written by the loop process, which holds the tracking loop.
+"""
+struct SignalEntry
+    signal::FixedName
+    carrier_doppler_pull_in_range_hz::Float64
+end
+
+SignalEntry(signal::Union{AbstractString,Symbol}, carrier_doppler_pull_in_range_hz::Real) =
+    SignalEntry(FixedName(signal), Float64(carrier_doppler_pull_in_range_hz))

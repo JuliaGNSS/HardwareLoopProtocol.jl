@@ -58,6 +58,10 @@ PositionVelocityTime also names, it uses their name and adds the unit.
   every `noise_rearm_nco_updates` NCO updates.
 - **Loop bandwidth**: not on the wire. It belongs to the tracking loop the loop
   process is started with.
+- **Pull-in range**: the largest carrier Doppler error the tracking loop pulls a
+  satellite in from (Kaplan and Hegarty's pull-in range), before bit sync. The
+  loop process publishes it per signal in the signal table ([`SignalEntry`](@ref)),
+  as the receiver cannot ask the tracking loop itself.
 - **Replica amplitudes**: the device's carrier table gain and code table RMS, not on
   the wire. The loop process's driver knows its device's replica and scales the
   correlator outputs to the software correlator's scale.
