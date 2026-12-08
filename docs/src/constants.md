@@ -112,6 +112,7 @@ HardwareLoopProtocol.INTEGRATE_WHOLE_BIT
 
 ```@docs
 HardwareLoopProtocol.MAX_BANDS
+HardwareLoopProtocol.MAX_SIGNALS
 HardwareLoopProtocol.LOOP_STATE_STARTING
 HardwareLoopProtocol.LOOP_STATE_RUNNING
 HardwareLoopProtocol.LOOP_STATE_STOPPING

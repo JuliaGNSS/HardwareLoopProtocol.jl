@@ -80,6 +80,7 @@ end
 
 channel_count(seg::Segment) = Int(_u32(seg, OFF_CHANNEL_COUNT))
 band_count(seg::Segment) = Int(_u32(seg, OFF_BAND_COUNT))
+signal_count(seg::Segment) = Int(_u32(seg, OFF_SIGNAL_COUNT))
 event_capacity(seg::Segment) = Int(_u32(seg, OFF_EVENT_CAPACITY))
 command_capacity(seg::Segment) = Int(_u32(seg, OFF_COMMAND_CAPACITY))
 device_index(seg::Segment) = Int(_u32(seg, OFF_DEVICE_INDEX))
@@ -93,6 +94,7 @@ The configuration the segment was created with, read back from its header.
 segment_config(seg::Segment) = SegmentConfig(
     channel_count(seg),
     band_table(seg),
+    signal_table(seg),
     event_capacity(seg),
     command_capacity(seg),
     device_index(seg),
@@ -109,6 +111,17 @@ function band_table(seg::Segment)
     [unsafe_load(Ptr{BandEntry}(seg.base + OFF_BAND_TABLE + (i - 1) * BAND_ENTRY_BYTES)) for i = 1:n]
 end
 
+"""
+    signal_table(seg) -> Vector{SignalEntry}
+
+The signals the loop process tracks, each with its tracking loop's carrier
+Doppler pull-in range.
+"""
+function signal_table(seg::Segment)
+    n = signal_count(seg)
+    [unsafe_load(Ptr{SignalEntry}(seg.base + OFF_SIGNAL_TABLE + (i - 1) * SIGNAL_ENTRY_BYTES)) for i = 1:n]
+end
+
 function _write_header!(seg::Segment, config::SegmentConfig, layout::Layout)
     # Zero the header first so no stale field can be read as meaningful before
     # the magic is written last.
@@ -117,6 +130,7 @@ function _write_header!(seg::Segment, config::SegmentConfig, layout::Layout)
     _set_u64!(seg, OFF_LAYOUT_HASH, layout_hash())
     _set_u32!(seg, OFF_CHANNEL_COUNT, config.channel_count)
     _set_u32!(seg, OFF_BAND_COUNT, length(config.bands))
+    _set_u32!(seg, OFF_SIGNAL_COUNT, length(config.signals))
     _set_u32!(seg, OFF_EVENT_CAPACITY, config.event_capacity)
     _set_u32!(seg, OFF_COMMAND_CAPACITY, config.command_capacity)
     _set_u32!(seg, OFF_EVENT_SLOT_BYTES, EVENT_SLOT_BYTES)
@@ -131,6 +145,9 @@ function _write_header!(seg::Segment, config::SegmentConfig, layout::Layout)
     _set_u64!(seg, OFF_NAV_SNAPSHOT, layout.nav_snapshot)
     for (i, band) in enumerate(config.bands)
         unsafe_store!(Ptr{BandEntry}(seg.base + OFF_BAND_TABLE + (i - 1) * BAND_ENTRY_BYTES), band)
+    end
+    for (i, signal) in enumerate(config.signals)
+        unsafe_store!(Ptr{SignalEntry}(seg.base + OFF_SIGNAL_TABLE + (i - 1) * SIGNAL_ENTRY_BYTES), signal)
     end
     _init_ring!(seg.base + layout.command_ring, config.command_capacity, COMMAND_SLOT_BYTES)
     _init_ring!(seg.base + layout.nav_ring, config.nav_capacity, EVENT_SLOT_BYTES)

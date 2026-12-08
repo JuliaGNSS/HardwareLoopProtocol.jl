@@ -21,13 +21,22 @@ tuning leaves. Every carrier Doppler in the protocol is relative to it. The loop
 process writes the band table; the receiver reads it with [`band_table`](@ref),
 for example to acquire around the right frequency.
 
+The loop process also writes a signal table: each signal it tracks with its
+tracking loop's carrier Doppler pull-in range. The receiver reads it with
+[`signal_table`](@ref) and sizes its acquisition's Doppler bins so that the
+Doppler it hands over lies within that range.
+
 ```@example usage
 using HardwareLoopProtocol
 const HLP = HardwareLoopProtocol
 
-config = SegmentConfig(; channel_count = 2, bands = [BandEntry(:L1, 4e6; intermediate_frequency_hz = -83.0)])
+config = SegmentConfig(;
+    channel_count = 2,
+    bands = [BandEntry(:L1, 4e6; intermediate_frequency_hz = -83.0)],
+    signals = [SignalEntry(:GPSL1CA, 250.0)],
+)
 seg = create_segment(nothing, config)
-band_table(seg)
+band_table(seg), signal_table(seg)
 ```
 
 ## Commands: receiver → loop

@@ -5,6 +5,7 @@
 ```@docs
 SegmentConfig
 BandEntry
+SignalEntry
 Segment
 create_segment
 attach_segment
@@ -13,6 +14,7 @@ segment_exists
 unlink_segment
 segment_config
 band_table
+signal_table
 PROTOCOL_VERSION
 ```
 
