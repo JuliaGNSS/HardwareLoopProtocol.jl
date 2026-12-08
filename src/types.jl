@@ -158,24 +158,28 @@ const STATE_LOOP_OPEN = UInt8(8)
 
 "Newest wins": the channel's loop state at the common NCO update boundary the tag's
 `sample_index` names — the Dopplers, the absolute code phase referenced to that
-boundary, the accumulated carrier phase, the sync state and the code periods
-into the current bit, and the NCO command in effect, which the next command
-replaces at `application_sample_index`. The C/N₀ is in dB-Hz, `-Inf` without an
-estimate. PVT and the dashboard read this; the same value is written into the
-channel's snapshot slot.
+boundary, the accumulated carrier phase and its correction, the sync state and
+the code periods into the current bit, and the NCO command in effect, which the
+next command replaces at `application_sample_index`. The C/N₀ is in dB-Hz, `-Inf`
+without an estimate. PVT and the dashboard read this; the same value is written
+into the channel's snapshot slot.
 
 The accumulated carrier phase is the carrier Doppler integrated over the NCO
 commands since the arm, in cycles and unfolded, as Tracking.jl's
 `get_accumulated_carrier_phase` counts it: it grows while the satellite closes.
 It is not the replica's carrier phase, which Tracking.jl folds to [-0.5, 0.5).
 In vector tracking the carrier-phase measurement adds TrackingLoops'
-`calc_carrier_phase_correction` to it.
+`calc_carrier_phase_correction` to it; `carrier_phase_correction_cycles` carries
+that correction at the boundary: the residual PLL's prediction while the vector
+loop steers the channel, `0` otherwise. A receiver reads the measurement as the
+sum of the two on either path.
 """
 struct LoopStateEvent
     carrier_doppler_hz::Float64
     code_doppler_hz::Float64
     code_phase_chips::Float64
     accumulated_carrier_phase_cycles::Float64
+    carrier_phase_correction_cycles::Float64
     cn0_dbhz::Float64
     nco_carrier_doppler_hz::Float64
     nco_code_doppler_hz::Float64
